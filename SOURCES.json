@@ -1,0 +1,62 @@
+{
+  "act": {
+    "url": "https://github.com/tonyzhaozh/act.git",
+    "commit": "742c753c0d4a5d87076c8f69e5628c79a8cc5488",
+    "modified": [
+      "detr/main.py",
+      "detr/models/backbone.py",
+      "detr/models/detr_vae.py",
+      "detr/models/position_encoding.py",
+      "detr/models/transformer.py",
+      "policy.py"
+    ],
+    "added": []
+  },
+  "diffusion_policy": {
+    "url": "https://github.com/real-stanford/diffusion_policy.git",
+    "commit": "5ba07ac6661db573af695b419a7947ecb704690f",
+    "modified": [
+      "diffusion_policy/model/diffusion/conditional_unet1d.py",
+      "diffusion_policy/policy/diffusion_unet_image_policy.py"
+    ],
+    "added": []
+  },
+  "openpi": {
+    "url": "https://github.com/Physical-Intelligence/openpi.git",
+    "commit": "c23745b5ad24e98f66967ea795a07b2588ed6c79",
+    "modified": [
+      "scripts/train.py",
+      "src/openpi/training/checkpoints.py",
+      "src/openpi/training/config.py",
+      "src/openpi/training/data_loader.py",
+      "src/openpi/training/optimizer.py"
+    ],
+    "added": [
+      "scripts/gradient_accumulation_test.py",
+      "src/openpi/training/distributed.py",
+      "src/openpi/training/distributed_test.py",
+      "src/openpi/training/optimizer_test.py"
+    ]
+  },
+  "OpenWAM": {
+    "url": "https://github.com/OpenWAM-Official/OpenWAM.git",
+    "commit": "987669f90ffcd65cda7f326184aad0f9524458a7",
+    "modified": [
+      "configs/train.yaml",
+      "openwam/dataloader/robotwin.py",
+      "openwam/model/action_backbone/separate_action_dit.py",
+      "openwam/model/architectures/base.py",
+      "openwam/model/architectures/dual_system/joint_self_attn.py",
+      "openwam/model/video_backbone/__init__.py",
+      "openwam/model/video_backbone/wan_backbone.py",
+      "openwam/train/openwam_trainer.py",
+      "openwam/train/utils/checkpointing.py",
+      "openwam/train/utils/training_utils.py"
+    ],
+    "added": [
+      "openwam/conditioning.py",
+      "openwam/dataloader/transforms/chunk_relative.py",
+      "openwam/train/utils/ae_only.py"
+    ]
+  }
+}

@@ -27,3 +27,6 @@ wandb/
 /artifacts/
 /logs/
 **/assets/
+
+/split_members.csv
+/eligibility.csv
