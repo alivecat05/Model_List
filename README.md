@@ -5,7 +5,7 @@
 | 模型 | 模型源码 | 训练入口 | 参考框架 | 每卡微批 × 卡数 × 累积 | 预测长度 |
 |---|---|---|---|---|---|
 | ACT | [act](models/act) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 32 × 8 × 1 | 30 |
-| Diffusion Policy（U-Net） | [diffusion_policy](models/diffusion_policy) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 16 × 8 × 2 | 32 |
+| Diffusion Policy（DP-Transformer） | [dp_transformer.py](src/ace_training/dp_transformer.py) · [diffusion_policy](models/diffusion_policy) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 16 × 8 × 2 | 32 |
 | π0.5 | [openpi](models/openpi) | [l0_pi.py](src/ace_training/l0_pi.py) | JAX / Flax / Optax，单进程八卡 FSDP | 4 × 8 × 8 | 50 |
 | OpenWAM-Alpha | [OpenWAM](models/OpenWAM) | [l0_wam.py](src/ace_training/l0_wam.py) | PyTorch / Accelerate / DeepSpeed ZeRO-2 | 4 × 8 × 8 | 32 |
 
@@ -30,18 +30,9 @@ python plan.py --model act --task toy --ratio 1 \
   --steps 30000 --train
 ```
 
-### Diffusion Policy（DP）
+### Diffusion Policy（DP-Transformer）
 
-64 组正式实验使用 U-Net。每个训练进程用 6 个线程读取和解码视频。
-
-```bash
-python plan.py --model dp --task toy --ratio 1 \
-  --micro-batch 16 --accumulate 2 --input-pipeline prefetch --workers 6 \
-  --steps 30000 --train
-```
-
-<details>
-<summary>可选的 DP-Transformer 训练命令</summary>
+主要使用 **DP-Transformer**。启动时显式指定 `--model dp_transformer`。每卡微批 16，累积 2 次，每个训练进程用 6 个线程读取和解码视频。断点和日志默认写入 `$ACE_L0_ROOT/runs/dp_transformer/` 下。
 
 ```bash
 python plan.py --model dp_transformer --task toy --ratio 1 \
@@ -49,7 +40,16 @@ python plan.py --model dp_transformer --task toy --ratio 1 \
   --steps 30000 --train
 ```
 
-该架构默认写入独立的 `runs/dp_transformer/` 目录。
+<details>
+<summary>可选的 U-Net 对照实验</summary>
+
+原 64 组实验矩阵中的 `dp` 对应 U-Net。该架构使用独立的 `runs/dp/` 目录，两种架构的断点不能混用。
+
+```bash
+python plan.py --model dp --task toy --ratio 1 \
+  --micro-batch 16 --accumulate 2 --input-pipeline prefetch --workers 6 \
+  --steps 30000 --train
+```
 
 </details>
 
@@ -111,8 +111,9 @@ export PYTHONPATH="$PWD/src"
 # π0.5 与 OpenWAM 仅检查实际视频读取和模型输入转换，分别在各自环境执行
 python -m ace_training.l0_pi --task toy --ratio 1 --output ../pi-check --check
 python -m ace_training.l0_wam --task toy --ratio 1 --output ../wam-check --check
-# ACT 或 DP 八卡梯度一致性测试，使用随机输入，不执行优化器更新
+# ACT 和 DP-Transformer 八卡梯度一致性测试，分别在各自环境执行，不更新参数
 python -m torch.distributed.run --standalone --nproc_per_node=8 -m ace_training.l0_small --model act --task dish --ratio 1 --output ../ddp-check --check-ddp
+python -m torch.distributed.run --standalone --nproc_per_node=8 -m ace_training.l0_small --model dp --architecture transformer --task toy --ratio 1 --output ../dpt-check --check-ddp
 ```
 
 如需用合成数据检查本地断点写入，可在 ACT 环境执行两步训练。完成后请将 `ACE_L0_ROOT` 切回真实数据目录。
