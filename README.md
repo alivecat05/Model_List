@@ -4,7 +4,7 @@
 
 | 模型 | 模型源码 | 训练入口 | 参考框架 | 每卡微批 × 卡数 × 累积 | 预测长度 |
 |---|---|---|---|---|---|
-| ACT | [StarVLA 风格的 LeRobot ACT](src/ace_training/act_starvla.py) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 32 × 8 × 1 | 30 |
+| ACT | [ACT](src/ace_training/act_starvla.py) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 32 × 8 × 1 | 30 |
 | Diffusion Policy（DP-Transformer） | [dp_transformer.py](src/ace_training/dp_transformer.py) · [diffusion_policy](models/diffusion_policy) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 16 × 8 × 2 | 32 |
 | π0.5 | [openpi](models/openpi) | [l0_pi.py](src/ace_training/l0_pi.py) | JAX / Flax / Optax，单进程八卡 FSDP | 4 × 8 × 8 | 50 |
 | OpenWAM-Alpha | [OpenWAM](models/OpenWAM) | [l0_wam.py](src/ace_training/l0_wam.py) | PyTorch / Accelerate / DeepSpeed ZeRO-2 | 4 × 8 × 8 | 32 |
