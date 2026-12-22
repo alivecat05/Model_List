@@ -58,7 +58,9 @@ def check():
     assert len({r["archive"] for r in runs}) == 64
     assert len({(r["task"], r["model"], r["ratio"]) for r in runs}) == 64
     for r in runs:
-        assert r["archive"] == "/".join([cfg["checkpoint_root"], r["model"],
+        folder = "act_starvla_v1" if r["model"] == "act" else r["model"]
+        assert r["run"].startswith(folder + "/")
+        assert r["archive"] == "/".join([cfg["checkpoint_root"], folder,
                                          "L0_" + r["name"] + "_" + r["ratio"].replace(":", "_")])
         cmd, env, _ = command(r)
         assert r["gpu"] == env["CUDA_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"

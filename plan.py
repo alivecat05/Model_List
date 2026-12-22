@@ -21,7 +21,8 @@ def matrix():
                 for ratio in ratios:
                     gpu = ",".join(map(str, range(h["gpus"])))
                     nr, nh = counts(ratio)
-                    path = f"{model}/{task}/robot_{nr:03d}_human_{nh:03d}"
+                    folder = "act_starvla_v1" if model == "act" else model
+                    path = f"{folder}/{task}/robot_{nr:03d}_human_{nh:03d}"
                     ratio_name = cfg["robot_to_human"][ratio].replace(":", "_")
                     group = f"L0_{cfg['tasks'][task]['name']}_{ratio_name}"
                     total = cfg["optimizer_steps"] * cfg["global_batch"]
@@ -44,7 +45,7 @@ def matrix():
                         robot_examples=total * nr // 150,
                         human_examples=total * nh // 150,
                         run=path,
-                        archive=f"{cfg['checkpoint_root']}/{model}/{group}",
+                        archive=f"{cfg['checkpoint_root']}/{folder}/{group}",
                     )
 
 
@@ -75,12 +76,7 @@ def command(row):
         cmd += ["ace_training.l0_pi"]
     else:
         cmd += ["torch.distributed.run"]
-        if model == "act" and cfg["act_parallelism"][row["host"]] > 1:
-            # This torch version uses a fixed port for --standalone.
-            cmd += ["--rdzv_backend=c10d", "--rdzv_endpoint=localhost:0",
-                    "--rdzv_id=" + row["run"].replace("/", "-")]
-        else:
-            cmd += ["--standalone"]
+        cmd += ["--standalone"]
         cmd += ["--nnodes=1", f"--nproc_per_node={row['gpus']}", "-m"]
         if model == "openwam_alpha":
             cmd += ["ace_training.l0_wam"]
@@ -145,7 +141,7 @@ def main():
     p.add_argument("--accumulate", type=int, help="default 32 / micro-batch")
     p.add_argument("--gradient-checkpointing", choices=("on", "off"), help="OpenWAM activations")
     p.add_argument("--audit-update", action="store_true", help="ACT/DP benchmarks: fingerprint first update")
-    p.add_argument("--max-grad-norm", type=float, help="opt-in ACT clipping after the first 100 updates")
+    p.add_argument("--max-grad-norm", type=float, help="ACT gradient norm cap from update 1 (default 1.0)")
     p.add_argument("--warmup", type=int, help="benchmark warmup iterations (default 3 large / 20 small)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--train", action="store_true", help="run local training with checkpoints")
@@ -218,8 +214,11 @@ def main():
         else:
             if a.audit_update:
                 cmd.append("--audit-update")
-            if a.max_grad_norm is not None:
-                cmd.extend(["--max-grad-norm", str(a.max_grad_norm)])
+            if row["model"] == "act":
+                act_cfg = cfg["models"]["act"]
+                if act_cfg.get("model") != "act_starvla_v1" or act_cfg.get("pre_norm") is not True:
+                    p.error("Use the current experiment.json in ACE_L0_ROOT for ACT")
+                cmd.extend(["--max-grad-norm", str(a.max_grad_norm or act_cfg["max_grad_norm"])])
             policy = cfg["models"][row["model"]]
             if row["model"] == "dp":
                 cmd.extend(["--architecture", "transformer" if transformer else "unet"])

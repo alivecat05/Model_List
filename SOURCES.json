@@ -1,16 +1,11 @@
 {
   "act": {
-    "url": "https://github.com/tonyzhaozh/act.git",
-    "commit": "742c753c0d4a5d87076c8f69e5628c79a8cc5488",
-    "modified": [
-      "detr/main.py",
-      "detr/models/backbone.py",
-      "detr/models/detr_vae.py",
-      "detr/models/position_encoding.py",
-      "detr/models/transformer.py",
-      "policy.py"
-    ],
-    "added": []
+    "implementation": "src/ace_training/act_starvla.py",
+    "framework": "StarVLA VM4A ACT design",
+    "dependency": "lerobot==0.4.4",
+    "url": "https://github.com/huggingface/lerobot",
+    "module": "lerobot.policies.act.modeling_act.ACTPolicy",
+    "vendored": false
   },
   "diffusion_policy": {
     "url": "https://github.com/real-stanford/diffusion_policy.git",

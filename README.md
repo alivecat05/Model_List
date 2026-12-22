@@ -1,10 +1,10 @@
 # ACE L0 单任务训练 · ACT / Diffusion Policy / π0.5 / OpenWAM-Alpha
 
-本仓库用于华为昇腾适配，收录四条实际训练路径的源码快照、实验配置、数据接口和离线验证工具。当前参考实现运行在 NVIDIA GPU 上，尚未在昇腾设备上验证。模型文件直接随仓库提供，无需初始化 Git 子模块。数据、预训练权重和私有基础设施配置需另行准备。
+本仓库用于华为昇腾适配，收录四条实际训练路径的源码快照、实验配置、数据接口和离线验证工具。当前参考实现运行在 NVIDIA GPU 上，尚未在昇腾设备上验证。训练入口和适配代码随仓库提供，ACT 使用独立安装的 LeRobot 0.4.4。无需初始化 Git 子模块。数据、预训练权重和私有基础设施配置需另行准备。
 
 | 模型 | 模型源码 | 训练入口 | 参考框架 | 每卡微批 × 卡数 × 累积 | 预测长度 |
 |---|---|---|---|---|---|
-| ACT | [act](models/act) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 32 × 8 × 1 | 30 |
+| ACT | [StarVLA 风格的 LeRobot ACT](src/ace_training/act_starvla.py) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 32 × 8 × 1 | 30 |
 | Diffusion Policy（DP-Transformer） | [dp_transformer.py](src/ace_training/dp_transformer.py) · [diffusion_policy](models/diffusion_policy) | [l0_small.py](src/ace_training/l0_small.py) | PyTorch DDP | 16 × 8 × 2 | 32 |
 | π0.5 | [openpi](models/openpi) | [l0_pi.py](src/ace_training/l0_pi.py) | JAX / Flax / Optax，单进程八卡 FSDP | 4 × 8 × 8 | 50 |
 | OpenWAM-Alpha | [OpenWAM](models/OpenWAM) | [l0_wam.py](src/ace_training/l0_wam.py) | PyTorch / Accelerate / DeepSpeed ZeRO-2 | 4 × 8 × 8 | 32 |
@@ -24,11 +24,18 @@ export ACE_L0_ROOT="/path/to/ace-l0"
 
 ### ACT
 
+`--model act` 使用 [StarVLA VM4A 风格的 ACT](src/ace_training/act_starvla.py)。请在单独的 Python 3.10 环境中安装 [ACT 依赖](env/act.json)，并将本仓库的 `experiment.json` 放到 `ACE_L0_ROOT`。每个节点同时只启动一组。
+
 ```bash
 python plan.py --model act --task toy --ratio 1 \
   --micro-batch 32 --accumulate 1 --input-pipeline baseline \
   --steps 30000 --train
 ```
+
+- 使用三路 240×320 RGB、16 维状态和 30 帧绝对动作。图像仅除以 255 一次。状态和动作分别按本组统计量做 Z-score，推理函数 `predict` 将动作还原到采集量纲。
+- 使用 7 层解码器的最后一层输出。注意力前启用 LayerNorm，潜变量采样和 KL 计算使用 FP32。AdamW 预热 1,200 步，视觉主干和其余参数的峰值学习率分别为 1e-5、5e-5，随后余弦衰减至 1e-6。梯度范数从第 1 步起限制到 1.0。
+- 结果默认写入 `$ACE_L0_ROOT/runs/act_starvla_v1/`。完整断点包含模型、优化器、归一化统计和运行配置。第 1 步和每 100 步记录各解码层梯度、视觉投影峰值和首层注意力输入峰值。只恢复同版本、同配置、同数据清单的断点。
+- 在 ACT 环境执行 `python verify_act.py` 可用合成样本在 CPU 上检查训练、断点恢复和动作反归一化。无需准备视频或预训练权重。
 
 ### Diffusion Policy（DP-Transformer）
 
@@ -124,4 +131,4 @@ python plan.py --model act --task dish --ratio 1 --steps 2 --train
 
 ## 来源和许可
 
-[SOURCES.json](SOURCES.json) 记录各上游仓库、基准提交、本地修改和新增模块。这里保留 L0 训练所需的源码和许可证，省略无关仿真、其他项目配置、部署服务与原仓库历史。ACT 和 DP 使用 MIT 许可证，OpenPI 和 OpenWAM 包含 Apache-2.0 许可证。各模型及其组件的许可证、NOTICE 和相关条款以相应子目录为准。权重需从各自授权来源另行取得。
+[SOURCES.json](SOURCES.json) 记录各上游仓库、基准提交、本地修改和新增模块。这里保留 L0 训练所需的源码和许可证，省略无关仿真、其他项目配置、部署服务与原仓库历史。ACT 调用独立安装的 LeRobot，DP 使用 MIT 许可证，OpenPI 和 OpenWAM 包含 Apache-2.0 许可证。各模型及其组件的许可证、NOTICE 和相关条款以相应子目录为准。权重需从各自授权来源另行取得。

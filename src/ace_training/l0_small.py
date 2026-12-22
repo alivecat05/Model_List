@@ -1,6 +1,13 @@
 """ACT and Diffusion Policy, one independent experiment per eight-GPU node."""
 
-import argparse, sys, time, json, math, copy, random, pickle
+import argparse
+import sys
+import time
+import json
+import math
+import copy
+import random
+import pickle
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
@@ -72,43 +79,12 @@ def make_dp(data, architecture="unet"):
     return model, optimizer, ema, config
 
 
-def make_act(out):
-    sys.path.insert(0, str(ROOT / "act"))
-    from policy import ACTPolicy
+def make_act(device, pretrained=True):
+    # Keep the LeRobot dependency out of the diffusion policy environment.
+    from . import act_starvla as act
 
-    h = settings()["models"]["act"]
-    config = {
-        k: h[k]
-        for k in [
-            "lr",
-            "lr_backbone",
-            "weight_decay",
-            "kl_weight",
-            "hidden_dim",
-            "dim_feedforward",
-            "enc_layers",
-            "dec_layers",
-            "nheads",
-            "backbone",
-        ]
-    }
-    config.update(num_queries=h["horizon"], camera_names=list(CAMS), state_dim=16)
-    model = ACTPolicy(
-        config,
-        argv=[
-            "--ckpt_dir",
-            str(out),
-            "--policy_class",
-            "ACT",
-            "--task_name",
-            "piperx_l0",
-            "--seed",
-            "42",
-            "--num_epochs",
-            "1",
-        ],
-    )
-    return model, model.configure_optimizers(), None, config
+    policy = act.make_policy(device, pretrained=pretrained)
+    return policy, act.optimizer(policy), None, dict(act.H)
 
 
 def atomic(path, text):
@@ -118,22 +94,29 @@ def atomic(path, text):
 
 
 def parallel(model, act, device):
-    # ACT has an unused padding head, DP has unused module marker parameters.
+    # Only DP has unused module marker parameters.
     return torch.nn.parallel.DistributedDataParallel(
         model,
         device_ids=[device],
         output_device=device,
-        find_unused_parameters=True,
+        find_unused_parameters=not act,
         broadcast_buffers=False,
     )
 
 
-def loss_for(net, act, b):
+def loss_for(net, act, b, parts=None):
     rgb, q, qs, action, pad = b
+    if act:
+        from .act_starvla import to_device
+
+        batch = to_device([rgb[:, 0], q, action, pad], rgb.device)
+        with torch.autocast(rgb.device.type, dtype=torch.bfloat16):
+            loss, detail = net(batch)
+        if parts is not None:
+            parts.append([detail["l1_loss"], detail["kld_loss"]])
+        return loss
     images = rgb.permute(0, 1, 2, 5, 3, 4).float().div_(255.0)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        if act:
-            return net(q, images[:, 0], action, pad)["loss"]
         obs = {cam: images[:, :, i] for i, cam in enumerate(CAMS)}
         obs["qpos"] = qs
         return net({"obs": obs, "action": action})
@@ -161,7 +144,7 @@ def check_ddp(args, rank, local_rank, bs):
     d = np.stack([-np.ones(16, np.float32), np.ones(16, np.float32)])
     act = args.model == "act"
     model, _, _, _ = (
-        make_act(args.output) if act else make_dp(SimpleNamespace(s=d, a=d, valid=np.arange(2)), args.architecture)
+        make_act(torch.device("cuda", local_rank)) if act else make_dp(SimpleNamespace(s=d, a=d, valid=np.arange(2)), args.architecture)
     )
     net = parallel(model, act, local_rank)
     torch.manual_seed(42 + rank)
@@ -178,6 +161,11 @@ def check_ddp(args, rank, local_rank, bs):
         ]
         loss = loss_for(net, act, b)
         loss.backward()
+        if act:
+            from .act_starvla import decoder_norms
+
+            if not (decoder_norms(model) > 0).all():
+                raise RuntimeError("Inactive ACT decoder layer")
         gs = [p.grad.detach() for p in model.parameters() if p.grad is not None]
         if not gs:
             raise RuntimeError("no gradients")
@@ -260,7 +248,13 @@ def run(args, rank, local_rank, world):
         parallel_views=fast,
         decode_workers=args.decode_workers,
     )
-    model, opt, ema, config = make_act(out) if act else make_dp(data, args.architecture)
+    if act:
+        from . import act_starvla
+
+        model, opt, ema, config = make_act(torch.device("cuda", local_rank), pretrained=not (out / "last.pt").exists())
+        diagnostics = act_starvla.Diagnostics(model)
+    else:
+        model, opt, ema, config = make_dp(data, args.architecture)
     stats = {
         k.replace("state_", "qpos_"): v for k, v in data.stats.items() if k.endswith(("_mean", "_std"))
     }
@@ -285,10 +279,15 @@ def run(args, rank, local_rank, world):
         image_size=[240, 320],
         precision="bf16",
     )
-    if args.max_grad_norm is not None:
-        if not act or not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0:
-            raise ValueError("Only ACT accepts a positive optional gradient limit")
-        spec.update(max_grad_norm=args.max_grad_norm, clip_after=100)
+    if args.max_grad_norm is not None and not act:
+        raise ValueError("Only ACT accepts --max-grad-norm")
+    limit = float("inf")
+    if act:
+        limit = args.max_grad_norm if args.max_grad_norm is not None else h["max_grad_norm"]
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError("Expected a positive finite ACT gradient limit")
+        config.update(max_grad_norm=limit, micro_per_gpu=micro, accumulate=accum)
+        spec.update(implementation=h["model"], max_grad_norm=limit, clip_after=0, views=list(CAMS))
     meta = out / "run.json"
     ck = out / "last.pt"
     log = out / "metrics.jsonl"
@@ -296,7 +295,12 @@ def run(args, rank, local_rank, world):
         raise ValueError("resume config mismatch")
     step = 0
     if ck.exists():
-        saved = torch.load(ck, map_location="cpu")
+        if act:
+            saved = torch.load(ck, map_location="cpu", weights_only=True)
+            if any(not torch.equal(torch.as_tensor(value), saved["norm_stats"][key]) for key, value in stats.items()):
+                raise ValueError("ACT normalization statistics changed since the last checkpoint")
+        else:
+            saved = torch.load(ck, map_location="cpu")
         if saved["spec"] != spec:
             raise ValueError("checkpoint config mismatch")
         model.load_state_dict(saved["policy"])
@@ -364,8 +368,7 @@ def run(args, rank, local_rank, world):
         else:
             b = data.batch(st, 0, bs)
         if act:
-            b["action"] = (b["action"] - stats["action_mean"]) / stats["action_std"]
-            b["state"] = (b["state"] - stats["qpos_mean"]) / stats["qpos_std"]
+            b["state"], b["action"] = act_starvla.normalize(b, stats)
         if fast:
             host = [rgb] + [torch.from_numpy(b[k]).pin_memory() for k in ("state", "states", "action", "pad")]
             with torch.cuda.stream(copy_stream):
@@ -389,7 +392,10 @@ def run(args, rank, local_rank, world):
             if step + 1 < stop_step:
                 pending = ex.submit(get, step + 1)
             wait = time.monotonic() - begin
-            if not act:
+            if act:
+                act_starvla.set_lr(opt, step + 1)
+                diagnostics.begin(step + 1)
+            else:
                 warm = h["warmup"]
                 factor = (
                     (step + 1) / warm
@@ -410,15 +416,26 @@ def run(args, rank, local_rank, world):
                 if rank == 0:
                     fingerprints = dict(inputs_by_rank=hashes, initial=audit_digest(model.parameters()))
             loss = 0
+            parts = [] if act else None
             for part in range(accum):
                 sl = slice(part * micro, (part + 1) * micro)
                 with net.no_sync() if part + 1 < accum else nullcontext():
-                    part_loss = loss_for(net, act, [v[sl] for v in b]) / accum
+                    part_loss = loss_for(net, act, [v[sl] for v in b], parts) / accum
                     part_loss.backward()
                     loss = loss + part_loss.detach().float()
             value, robot = totals(loss, nr, len(b[0]), step, args.ratio)
+            if act:
+                components = loss.new_tensor(parts).mean(0)
+                dist.all_reduce(components)
+                components.div_(world)
+                if diagnostics.enabled:
+                    maxima = diagnostics.peaks(accum)
+                    dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
+                    norms = act_starvla.decoder_norms(model)
+                    if not torch.isfinite(maxima).all() or not (norms > 0).all():
+                        raise RuntimeError(f"Invalid ACT features or decoder gradients at update {step+1}")
             norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), args.max_grad_norm if step >= 100 and args.max_grad_norm else float("inf"),
+                model.parameters(), limit,
                 error_if_nonfinite=True
             )
             if norm == 0:
@@ -460,6 +477,12 @@ def run(args, rank, local_rank, world):
                     wait=round(stall, 4),
                     peak_gb=round(peak, 2),
                 )
+                if act:
+                    record.update(l1=float(components[0]), kl=float(components[1]),
+                                  lr_backbone=opt.param_groups[1]["lr"], grad_clipped=float(norm) > limit)
+                    if diagnostics.enabled:
+                        record.update(projected_abs_max=float(maxima[0]), attention_input_abs_max=float(maxima[1]),
+                                      decoder_grad_norms=norms.tolist())
                 print(json.dumps(record), file=f)
                 if step <= 3 or step % 20 == 0:
                     print(json.dumps(record), flush=True)
@@ -481,7 +504,7 @@ def run(args, rank, local_rank, world):
                         world_size=world,
                         global_batch_size=256,
                         policy_config=config,
-                        norm_stats=stats,
+                        norm_stats={k: torch.as_tensor(v) for k,v in stats.items()} if act else stats,
                         image_size=[240, 320],
                     )
                     if ema:
@@ -508,7 +531,7 @@ def main(args):
     dist.init_process_group("nccl")
     try:
         verify_world(args.model, dist.get_world_size())
-        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = args.model != "act"
         torch.backends.cudnn.allow_tf32 = True
         torch.manual_seed(42)
         np.random.seed(42)

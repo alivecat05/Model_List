@@ -38,11 +38,6 @@
     "right_wrist"
   ],
   "single_task": true,
-  "act_parallelism": {
-    "node_a": 2,
-    "node_b": 2,
-    "node_c": 2
-  },
   "holdout": false,
   "data_root": "data",
   "checkpoint_root": "checkpoints",
@@ -209,7 +204,7 @@
       "accumulate": 1,
       "precision": "bf16",
       "lr": 5e-05,
-      "lr_backbone": 5e-05,
+      "lr_backbone": 1e-05,
       "horizon": 30,
       "save_every": 2000,
       "kl_weight": 10,
@@ -224,9 +219,28 @@
         320
       ],
       "optimizer": "AdamW",
-      "weight_decay": 0.0001,
-      "schedule": "constant",
-      "mode": "PyTorch DDP"
+      "weight_decay": 1e-08,
+      "schedule": "cosine_with_min_lr",
+      "mode": "PyTorch DDP",
+      "model": "act_starvla_v1",
+      "lerobot": "0.4.4",
+      "pre_norm": true,
+      "normalization": {
+        "rgb": "uint8/255",
+        "state": "zscore",
+        "action": "zscore",
+        "std_floor": 0.01
+      },
+      "warmup": 1200,
+      "min_lr": 1e-06,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "eps": 1e-08,
+      "max_grad_norm": 1.0,
+      "prefetch_groups": 6,
+      "decode_workers": 6
     },
     "dp": {
       "gpus": 8,

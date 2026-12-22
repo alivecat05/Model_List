@@ -15,7 +15,7 @@ python plan.py --model openwam_alpha --task toy --ratio 1 --benchmark --micro-ba
 python plan.py --model openwam_alpha --task toy --ratio 1 --benchmark --micro-batch 8 --accumulate 4 --gradient-checkpointing off --warmup 3 --steps 8 --output ../wam-off
 ```
 
-查看输出中的 `benchmark.json`、`metrics.jsonl` 和 `run.json`。本地运行元数据含数据集标识，请勿公开。正式训练用 `--train` 和独立输出目录，省略 `--steps` 执行 30,000 次更新。用相同微批、架构、重计算设置和名单恢复对应断点。默认训练配置见 [README](README.md)。ACT 如需沿用固定档，可显式指定 `--micro-batch 16 --workers 6 --accumulate 2`。ACT 的 `--max-grad-norm` 默认关闭，显式传入正值后从第 101 步开始生效，本次测速未使用。
+查看输出中的 `benchmark.json`、`metrics.jsonl` 和 `run.json`。本地运行元数据含数据集标识，请勿公开。正式训练用 `--train` 和独立输出目录，省略 `--steps` 执行 30,000 次更新。用相同微批、架构、重计算设置和名单恢复对应断点。默认训练配置见 [README](README.md)。ACT 如需沿用固定档，可显式指定 `--micro-batch 16 --workers 6 --accumulate 2`。ACT 从第 1 步起默认使用 `--max-grad-norm 1.0`。StarVLA 风格 ACT 的八卡吞吐待实测。
 
 ## 对照结果
 
@@ -23,12 +23,10 @@ python plan.py --model openwam_alpha --task toy --ratio 1 --benchmark --micro-ba
 
 | 模型 | 每卡微批 × 累积 | 预热 + 计时更新数 | 串行 | 6 线程预取 |
 |---|---|---|---|---|
-| ACT | 16 × 2 | 12 + 30 | 881.80 | 1,002.89 |
-| ACT | 32 × 1 | 12 + 30 | 892.19 | 1,169.05 |
 | DP U-Net | 16 × 2 | 10 + 35 | 946.93 | 1,002.94 |
 | DP Transformer | 16 × 2 | 20 + 100 | 827.22 | 915.84 |
 
-DP 升级到 PyTorch 2.0.1、torchvision 0.15.2、CUDA 11.8。先前 PyTorch 1.12.1 下 DP Transformer 的同档流式记录为 522.72 样本/秒，跨环境的 120 步最大绝对损失差为 0.000044。跨运行对照受设备和存储负载影响。各组保持原图像尺寸与动作长度。ACT 和 [DP](https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/config/task/real_pusht_image.yaml) 每路高 240、宽 320，[π0.5](https://github.com/Physical-Intelligence/openpi/blob/main/src/openpi/models/model.py) 每路 224 × 224，[OpenWAM](https://github.com/OpenWAM-Official/OpenWAM/blob/main/configs/dataloader/robotwin.yaml) 拼接后高 384、宽 320，共 9 帧。
+DP 升级到 PyTorch 2.0.1、torchvision 0.15.2、CUDA 11.8。先前 PyTorch 1.12.1 下 DP Transformer 的同档流式记录为 522.72 样本/秒，跨环境的 120 步最大绝对损失差为 0.000044。跨运行对照受设备和存储负载影响。各组保持原图像尺寸与动作长度。[DP](https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/config/task/real_pusht_image.yaml) 每路高 240、宽 320，[π0.5](https://github.com/Physical-Intelligence/openpi/blob/main/src/openpi/models/model.py) 每路 224 × 224，[OpenWAM](https://github.com/OpenWAM-Official/OpenWAM/blob/main/configs/dataloader/robotwin.yaml) 拼接后高 384、宽 320，共 9 帧。
 
 | 模型 | 每卡微批 × 累积 | 预热 + 计时更新数 | 样本/秒 |
 |---|---|---|---|
@@ -48,6 +46,6 @@ python verify_optimizations.py compare ../dpt-base ../dpt-fast
 ```
 
 - `smoke.py` 用合成输入核查 64 组配置、命令行批量约束以及改变微批前后同一步的样本顺序、视图、目标动作与掩码。真实数据的 `frames` 抽取两种来源各一段，320 个采样窗口共 1,116 张去重后的各相机图像，逐像素一致。
-- 对 ACT 和 DP，去掉 `--workers 6` 并指定 `--input-pipeline baseline` 即可生成对应基线。两组都带 `--audit-update`。上表四组各自的八进程首批输入、初始参数、首步梯度、更新后的参数及适用的 EMA 参数摘要相同。含预热的全部记录中，损失、梯度范数、学习率和来源计数逐步相等。参数和梯度摘要只在首步计算，取自同步后的 rank 0。
+- 对 ACT 和 DP，去掉 `--workers 6` 并指定 `--input-pipeline baseline` 即可生成对应基线。两组都带 `--audit-update`。两种 DP 的基线与预取版本各自的八进程首批输入、初始参数、首步梯度、更新后的参数及适用的 EMA 参数摘要相同。含预热的全部记录中，损失、梯度范数、学习率和来源计数逐步相等。参数和梯度摘要只在首步计算，取自同步后的 rank 0。
 - `compare` 要求记录完全一致，报告最大绝对差并在不一致时返回非零值。可用 `python verify_optimizations.py compare ../wam-on ../wam-off` 定位重计算差异。π0.5 的累积和恢复测试位于 [gradient_accumulation_test.py](models/openpi/scripts/gradient_accumulation_test.py)，验证累积 4 次和 8 次的优化器更新边界、EMA 和参数。
 - 这些结果只覆盖上述数据、步数与数值检查。评估最终训练质量应使用独立的同任务评测集，固定起始场景、推理设置与训练预算，按任务和配比分别对比动作误差、夹爪误差及真机成功率。当前训练名单没有预留验证集，不能用短测训练损失承诺最终成功率不变。

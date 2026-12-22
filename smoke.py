@@ -53,6 +53,9 @@ def check_benchmark_commands():
             plan.main()
             cmd = run.call_args.args[0]
             assert cmd[cmd.index("--steps") + 1] == "30000" and "--benchmark-steps" in cmd
+            if model == "act":
+                assert "--standalone" in cmd
+                assert cmd[cmd.index("--max-grad-norm") + 1] == "1.0"
             large = model in ("pi05", "openwam_alpha")
             assert int(cmd[cmd.index("--micro-batch") + 1]) == (8 if large else 16)
             assert int(cmd[cmd.index("--accumulate") + 1]) == (4 if large else 2)
