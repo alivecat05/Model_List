@@ -9,9 +9,81 @@
 | π0.5 | [openpi](models/openpi) | [l0_pi.py](src/ace_training/l0_pi.py) | JAX / Flax / Optax，单进程八卡 FSDP | 4 × 8 × 8 | 50 |
 | OpenWAM-Alpha | [OpenWAM](models/OpenWAM) | [l0_wam.py](src/ace_training/l0_wam.py) | PyTorch / Accelerate / DeepSpeed ZeRO-2 | 4 × 8 × 8 | 32 |
 
-上表为仓库内 `experiment.json` 的训练默认值。**八卡测速固定档**用 ACT 和 DP 每卡 16、累积 2 次、每进程 6 个视频读取解码线程，π0.5 和 OpenWAM 每卡 8、累积 4 次。所有组合每次优化器更新都用 256 个样本。`dp_transformer` 可独立测评或训练，不改变原有 64 组矩阵中的 U-Net。
+## 训练启动命令
 
-[测速命令、实测结果和精度检查](BENCHMARKS.md) 包含重计算、预取对照及验收范围。预览和正式训练都能显式指定微批与累积次数。保留旧数据目录的用户请注意，`ACE_L0_ROOT/experiment.json` 可能定义了其他训练默认值。
+每条命令单独启动一个模型，使用**单机 8 卡、Global Batch 256、30,000 次优化器更新**。示例统一训练整理玩具（`toy`），机器人和人类各 75 条（`--ratio 1`）。微批和累积次数沿用上表的[正式训练配置](experiment.json)。
+
+在仓库根目录执行。先按[环境与权重说明](PORTING.md#参考环境)激活对应模型的 Python 环境，准备预训练权重和[数据目录](PORTING.md#数据接口)。启动器负责分配八张卡，直接运行 `python plan.py` 即可。**去掉 `--train` 可预览命令**，预览不会占用 GPU。
+
+```bash
+# 改成包含 experiment.json、index/ 和 splits/ 的实际目录
+export ACE_L0_ROOT="/path/to/ace-l0"
+# 仅在从桶读取视频时设置，前缀须与索引中的视频路径一致
+# export ACE_VIDEO_ROOT="myremote:bucket/training"
+```
+
+### ACT
+
+```bash
+python plan.py --model act --task toy --ratio 1 \
+  --micro-batch 32 --accumulate 1 --input-pipeline baseline \
+  --steps 30000 --train
+```
+
+### Diffusion Policy（DP）
+
+64 组正式实验使用 U-Net。每个训练进程用 6 个线程读取和解码视频。
+
+```bash
+python plan.py --model dp --task toy --ratio 1 \
+  --micro-batch 16 --accumulate 2 --input-pipeline prefetch --workers 6 \
+  --steps 30000 --train
+```
+
+<details>
+<summary>可选的 DP-Transformer 训练命令</summary>
+
+```bash
+python plan.py --model dp_transformer --task toy --ratio 1 \
+  --micro-batch 16 --accumulate 2 --input-pipeline prefetch --workers 6 \
+  --steps 30000 --train
+```
+
+该架构默认写入独立的 `runs/dp_transformer/` 目录。
+
+</details>
+
+### π0.5
+
+```bash
+python plan.py --model pi05 --task toy --ratio 1 \
+  --micro-batch 4 --accumulate 8 \
+  --steps 30000 --train
+```
+
+### OpenWAM-Alpha
+
+```bash
+python plan.py --model openwam_alpha --task toy --ratio 1 \
+  --micro-batch 4 --accumulate 8 --gradient-checkpointing on \
+  --steps 30000 --train
+```
+
+### 切换任务、配比和输出目录
+
+- `--task` 可选 `dish` 收好餐具、`toy` 整理玩具、`dental` 整理牙具、`tissue` 补充台面纸巾。
+- `--ratio` 按下表选择。四个模型共用同一任务、同一配比的名单，每组 150 条，每条在完整训练中贡献 51,200 个窗口。
+- 断点和日志默认写入 `$ACE_L0_ROOT/runs/<模型>/<任务>/robot_<机器人条数>_human_<人类条数>/`。可用 `--output` 指定独立目录。沿用相同配置和目录可从完整断点续训。重新开始实验请使用新目录。
+- 当前仓库提供本地训练与保存功能。集群调度、桶上传和自动清理由部署环境负责。
+
+| `--ratio` | 机器人 ∶ 人类 | 机器人条数 | 人类条数 |
+|---|---|---:|---:|
+| `0` | 1 ∶ 0 | 150 | 0 |
+| `1` | 1 ∶ 1 | 75 | 75 |
+| `2` | 1 ∶ 2 | 50 | 100 |
+| `3` | 1 ∶ 3 | 38 | 112 |
+
+**吞吐测试**使用独立的 `--benchmark` 模式。ACT 和 DP 每卡 16、累积 2 次、每进程 6 个解码线程，π0.5 和 OpenWAM 每卡 8、累积 4 次。详见[测速命令、实测结果和精度检查](BENCHMARKS.md)。
 
 ## 从无数据检查开始
 
@@ -43,19 +115,11 @@ python -m ace_training.l0_wam --task toy --ratio 1 --output ../wam-check --check
 python -m torch.distributed.run --standalone --nproc_per_node=8 -m ace_training.l0_small --model act --task dish --ratio 1 --output ../ddp-check --check-ddp
 ```
 
-## 单组训练
-
-选择对应模型的独立环境，保留上一步的合成数据设置或提供真实数据目录。默认只打印命令，显式传入 `--train` 后才会启动。以下二步训练会更新权重并在本地写入断点。
+如需用合成数据检查本地断点写入，可在 ACT 环境执行两步训练。完成后请将 `ACE_L0_ROOT` 切回真实数据目录。
 
 ```bash
 python plan.py --model act --task dish --ratio 1 --steps 2 --train
 ```
-
-- 模型参数为 `act`、`dp`、`dp_transformer`、`pi05`、`openwam_alpha`。单次只启动一组。完整训练省略 `--steps`，每组执行 30,000 次优化器更新，global batch 256。
-- 任务为 `dish` 收好餐具、`toy` 整理玩具、`dental` 整理牙具、`tissue` 补充台面纸巾。
-- `--ratio` 取 0、1、2、3，对应机器人和人类条数分别为 150/0、75/75、50/100、38/112。四个模型使用同一批名单，单次训练只用一个任务。每组保持 150 条，每条在全程贡献 51,200 个窗口。
-- [实验配置](experiment.json) 定义网络、优化器和采样规格。匿名节点名仅用于复现排程顺序。启动器使用当前 Python 环境，默认将结果保存到数据根目录的 `runs/` 下。可用 `--output` 指定独立目录。使用相同配置与输出目录可从已有完整断点恢复。请勿让两个进程写入同一目录。
-- [适配说明](PORTING.md) 包含硬件相关代码位置、环境版本、真实数据接口、权重和验收项目。发布版不含集群调度、桶上传和自动清理脚本。
 
 ## 来源和许可
 
