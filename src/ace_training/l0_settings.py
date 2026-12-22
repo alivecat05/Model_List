@@ -21,8 +21,8 @@ def settings():
             or m["micro_per_gpu"] * m["accumulate"] != 32
         ):
             raise ValueError(f"{name}: each experiment needs 8 GPUs, 32 examples per GPU per update")
-        if name in ("act", "dp") and m["accumulate"] != 1:
-            raise ValueError("ACT and DP require one synchronized pass per update")
+        if name in ("act", "dp") and m["micro_per_gpu"] not in (16, 32):
+            raise ValueError("Expected ACT/DP micro-batch 16 or 32")
     if v["episodes_per_run"] != 150 or [
         (v["episode_counts"][k]["robot"], v["episode_counts"][k]["human"]) for k in v["robot_to_human"]
     ] != [(150, 0), (75, 75), (50, 100), (38, 112)]:
@@ -52,3 +52,17 @@ def counts(ratio):
 def manifest(task, ratio):
     r, h = counts(ratio)
     return f"splits/{task}/robot_{r:03d}_human_{h:03d}.json"
+
+
+def runtime_settings(name, micro, accumulation):
+    """Apply a checked, process-local override without modifying experiment.json."""
+    h = settings()["models"][name]
+    if micro is not None:
+        if micro not in (4, 8) or name not in ("pi05", "openwam_alpha"):
+            raise ValueError("Large policies support micro-batch 4 or 8")
+        h["micro_per_gpu"] = micro
+        h["accumulate"] = 32 // micro
+    if accumulation is not None and accumulation != h["accumulate"]:
+        raise ValueError("Expected 8 GPUs x micro-batch x accumulation = 256")
+    verify_world(name, 8)
+    return h

@@ -230,8 +230,10 @@
     },
     "dp": {
       "gpus": 8,
-      "micro_per_gpu": 32,
-      "accumulate": 1,
+      "micro_per_gpu": 16,
+      "accumulate": 2,
+      "decode_workers": 6,
+      "prefetch_groups": 6,
       "precision": "bf16",
       "lr": 0.0001,
       "warmup": 500,

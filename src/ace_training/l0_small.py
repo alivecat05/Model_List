@@ -14,7 +14,7 @@ from .l0_stream import Stream, CAMS, quota
 ROOT = Path(__file__).resolve().parents[2] / "models"
 
 
-def make_dp(data):
+def make_dp(data, architecture="unet"):
     h = settings()["models"]["dp"]
     sys.path.insert(0, str(ROOT / "diffusion_policy"))
     from diffusion_policy.model.vision.model_getter import get_resnet
@@ -51,7 +51,14 @@ def make_dp(data):
         steps_offset=0,
         prediction_type="epsilon",
     )
-    model = DiffusionUnetImagePolicy(noise_scheduler=noise, obs_encoder=enc, **config)
+    if architecture == "transformer":
+        from .dp_transformer import ImageTransformer
+        config = dict(shape_meta=meta, horizon=h["horizon"], n_obs_steps=h["obs"],
+                      architecture=architecture, layers=8, heads=4, width=256,
+                      num_train_timesteps=h["diffusion_steps"])
+        model = ImageTransformer(enc, noise, config)
+    else:
+        model = DiffusionUnetImagePolicy(noise_scheduler=noise, obs_encoder=enc, **config)
     norm = LinearNormalizer()
     norm.fit({"qpos": data.s[data.valid], "action": data.a[data.valid]}, mode="limits")
     for k in CAMS:
@@ -59,7 +66,7 @@ def make_dp(data):
     model.set_normalizer(norm)
     model.cuda()
     ema = EMAModel(copy.deepcopy(model), power=h["ema_power"])
-    optimizer = torch.optim.AdamW(
+    optimizer = model.optimizer(h) if architecture == "transformer" else torch.optim.AdamW(
         model.parameters(), lr=h["lr"], betas=(0.95, 0.999), weight_decay=h["weight_decay"]
     )
     return model, optimizer, ema, config
@@ -154,7 +161,7 @@ def check_ddp(args, rank, local_rank, bs):
     d = np.stack([-np.ones(16, np.float32), np.ones(16, np.float32)])
     act = args.model == "act"
     model, _, _, _ = (
-        make_act(args.output) if act else make_dp(SimpleNamespace(s=d, a=d, valid=np.arange(2)))
+        make_act(args.output) if act else make_dp(SimpleNamespace(s=d, a=d, valid=np.arange(2)), args.architecture)
     )
     net = parallel(model, act, local_rank)
     torch.manual_seed(42 + rank)
@@ -209,17 +216,38 @@ def check_ddp(args, rank, local_rank, bs):
             )
 
 
+def audit_digest(tensors):
+    """Hash exact tensor bytes once during warmup, never write model tensors."""
+    import hashlib
+    digest = hashlib.sha256()
+    for t in tensors:
+        if t is not None:
+            digest.update(str((t.dtype, tuple(t.shape))).encode())
+            digest.update(t.detach().contiguous().cpu().numpy().tobytes())
+        else:
+            digest.update(b"none")
+    return digest.hexdigest()
+
+
 def run(args, rank, local_rank, world):
     act = args.model == "act"
     h = settings()["models"][args.model]
-    bs = h["micro_per_gpu"]
+    bs = h["micro_per_gpu"] * h["accumulate"]  # samples per rank and optimizer update
     if args.check_ddp:
         return check_ddp(args, rank, local_rank, bs)
     out = args.output
-    if args.benchmark:
-        bench = ROOT.parent / "runs/benchmarks"
-        if bench not in out.resolve().parents or (out / "last.pt").exists():
-            raise ValueError("Benchmark runs must use a separate scratch directory")
+    if args.audit_update and not args.benchmark:
+        raise ValueError("Update audit requires a benchmark")
+    if args.benchmark and any((out / key).exists() for key in ("last.pt", "DONE", "metrics.jsonl")):
+        raise ValueError("Benchmark runs must use a fresh scratch directory")
+    stop_step = args.benchmark_steps if args.benchmark_steps is not None else args.steps
+    if not 1 <= stop_step <= args.steps <= 30000 or (args.benchmark_steps is not None and not args.benchmark):
+        raise ValueError("Invalid benchmark length")
+    micro = args.micro_batch if args.micro_batch is not None else h["micro_per_gpu"]
+    accum = args.accumulate if args.accumulate is not None else bs // micro
+    if world * micro * accum != 256 or (act and args.architecture != "unet"):
+        raise ValueError("Expected 8 GPUs x micro-batch x accumulation = 256, transformer requires DP")
+    fast = (args.input_pipeline or ("baseline" if act else "prefetch")) == "prefetch"
     out.mkdir(parents=True, exist_ok=True)
     data = Stream(
         args.task,
@@ -228,9 +256,11 @@ def run(args, rank, local_rank, world):
         offsets=(0,) if act else tuple(range(h["obs"])),
         rank=rank,
         world=world,
-        prefetch_groups=6,
+        prefetch_groups=args.prefetch_groups if fast else 6,
+        parallel_views=fast,
+        decode_workers=args.decode_workers,
     )
-    model, opt, ema, config = make_act(out) if act else make_dp(data)
+    model, opt, ema, config = make_act(out) if act else make_dp(data, args.architecture)
     stats = {
         k.replace("state_", "qpos_"): v for k, v in data.stats.items() if k.endswith(("_mean", "_std"))
     }
@@ -246,8 +276,8 @@ def run(args, rank, local_rank, world):
         policy_config=config,
         global_batch=256,
         world_size=world,
-        micro_per_gpu=bs,
-        accumulation=h["accumulate"],
+        micro_per_gpu=micro,
+        accumulation=accum,
         episodes=data.ids,
         source_order=["robot", "human"],
         fps=30,
@@ -255,6 +285,10 @@ def run(args, rank, local_rank, world):
         image_size=[240, 320],
         precision="bf16",
     )
+    if args.max_grad_norm is not None:
+        if not act or not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0:
+            raise ValueError("Only ACT accepts a positive optional gradient limit")
+        spec.update(max_grad_norm=args.max_grad_norm, clip_after=100)
     meta = out / "run.json"
     ck = out / "last.pt"
     log = out / "metrics.jsonl"
@@ -272,7 +306,10 @@ def run(args, rank, local_rank, world):
             model.cuda(local_rank)
             ema.averaged_model.load_state_dict(saved["ema"])
             ema.averaged_model.cuda(local_rank)
-            opt.param_groups[0]["params"] = list(model.parameters())
+            if args.architecture == "unet":
+                opt.param_groups[0]["params"] = list(model.parameters())
+            else:
+                opt = model.optimizer(h)
         opt.load_state_dict(saved["optimizer"])
         step = int(saved["step"])
         if ema:
@@ -301,8 +338,12 @@ def run(args, rank, local_rank, world):
             step,
             "gpus",
             world,
-            "per_gpu",
-            bs,
+            "micro_per_gpu",
+            micro,
+            "accumulate",
+            accum,
+            "workers",
+            args.decode_workers if fast else "baseline",
             "global",
             world * bs,
             flush=True,
@@ -310,22 +351,42 @@ def run(args, rank, local_rank, world):
     net = parallel(model, act, local_rank)
     net.train()
 
+    copy_stream = torch.cuda.Stream(device=local_rank) if fast else None
+
     def get(st):
         torch.cuda.set_device(local_rank)
-        b = data.batch(st, 0, bs)
+        if fast:
+            # Assemble RGB directly in page-locked storage. The copy stream
+            # transfers the next batch during the current backward pass.
+            rgb = torch.empty((bs, len(data.offsets), len(CAMS), 240, 320, 3),
+                              dtype=torch.uint8, pin_memory=True)
+            b = data.batch(st, 0, bs, image_out=rgb.numpy())
+        else:
+            b = data.batch(st, 0, bs)
         if act:
             b["action"] = (b["action"] - stats["action_mean"]) / stats["action_std"]
             b["state"] = (b["state"] - stats["qpos_mean"]) / stats["qpos_std"]
+        if fast:
+            host = [rgb] + [torch.from_numpy(b[k]).pin_memory() for k in ("state", "states", "action", "pad")]
+            with torch.cuda.stream(copy_stream):
+                device = [t.to(local_rank, non_blocking=True) for t in host]
+                ready = copy_stream.record_event()
+            return int((b["domain"] == 0).sum()), device, ready
         return int((b["domain"] == 0).sum()), [
             torch.from_numpy(b[k]).pin_memory() for k in ("image", "state", "states", "action", "pad")
-        ]
+        ], None
 
     with ThreadPoolExecutor(1) as ex, log.open("a", buffering=1) if rank == 0 else nullcontext() as f:
-        pending = ex.submit(get, step) if step < args.steps else None
-        while step < args.steps:
+        pending = ex.submit(get, step) if step < stop_step else None
+        while step < stop_step:
             begin = time.monotonic()
-            nr, b = pending.result()
-            if step + 1 < args.steps:
+            nr, b, ready = pending.result()
+            if ready is not None:
+                current = torch.cuda.current_stream()
+                current.wait_event(ready)
+                for tensor in b:
+                    tensor.record_stream(current)
+            if step + 1 < stop_step:
                 pending = ex.submit(get, step + 1)
             wait = time.monotonic() - begin
             if not act:
@@ -335,21 +396,45 @@ def run(args, rank, local_rank, world):
                     if step < warm
                     else 0.5 * (1 + math.cos(math.pi * (step - warm) / max(args.steps - warm, 1)))
                 )
-                opt.param_groups[0]["lr"] = factor * h["lr"]
+                for group in opt.param_groups:
+                    group["lr"] = factor * h["lr"]
             # Per-rank noise/dropout can be reproduced at the same update after a resume.
             torch.manual_seed(42 + world * step + rank)
             opt.zero_grad(set_to_none=True)
-            loss = loss_for(net, act, [v.cuda(non_blocking=True) for v in b])
-            loss.backward()
+            if ready is None:
+                b = [v.cuda(non_blocking=True) for v in b]
+            audit = args.audit_update and step == 0
+            if audit:
+                hashes = [None] * world
+                dist.all_gather_object(hashes, audit_digest(b))
+                if rank == 0:
+                    fingerprints = dict(inputs_by_rank=hashes, initial=audit_digest(model.parameters()))
+            loss = 0
+            for part in range(accum):
+                sl = slice(part * micro, (part + 1) * micro)
+                with net.no_sync() if part + 1 < accum else nullcontext():
+                    part_loss = loss_for(net, act, [v[sl] for v in b]) / accum
+                    part_loss.backward()
+                    loss = loss + part_loss.detach().float()
             value, robot = totals(loss, nr, len(b[0]), step, args.ratio)
             norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), float("inf"), error_if_nonfinite=True
+                model.parameters(), args.max_grad_norm if step >= 100 and args.max_grad_norm else float("inf"),
+                error_if_nonfinite=True
             )
             if norm == 0:
                 raise RuntimeError("zero gradient")
+            if audit and rank == 0:
+                fingerprints["gradients"] = audit_digest(p.grad for p in model.parameters())
             opt.step()
             if ema:
                 ema.step(model)
+            if audit:
+                if rank == 0:
+                    fingerprints["updated"] = audit_digest(model.parameters())
+                    if ema:
+                        fingerprints["ema"] = audit_digest(ema.averaged_model.parameters())
+                    atomic(out / "first_update.json", json.dumps(fingerprints, indent=2))
+                dist.barrier()
             step += 1
             torch.cuda.synchronize()
             elapsed = torch.tensor(
@@ -365,6 +450,8 @@ def run(args, rank, local_rank, world):
                     global_batch=256,
                     world_size=world,
                     per_gpu=bs,
+                    micro_per_gpu=micro,
+                    accumulate=accum,
                     robot=robot,
                     human=256 - robot,
                     lr=opt.param_groups[0]["lr"],
@@ -405,6 +492,7 @@ def run(args, rank, local_rank, world):
                     if step == args.steps:
                         torch.save(payload.get("ema", payload["policy"]), out / "policy_latest.ckpt")
                 dist.barrier()
+    data.close()
     if rank == 0 and not args.benchmark:
         atomic(out / "DONE", str(step) + "\n")
 
@@ -437,6 +525,15 @@ if __name__ == "__main__":
     p.add_argument("--ratio", type=int, choices=range(4), required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--steps", type=int, default=30000)
+    p.add_argument("--max-grad-norm", type=float)
+    p.add_argument("--audit-update", action="store_true")
+    p.add_argument("--benchmark-steps", type=int)
+    p.add_argument("--architecture", choices=("unet", "transformer"), default="unet")
+    p.add_argument("--micro-batch", type=int, choices=(16, 32))
+    p.add_argument("--accumulate", type=int, choices=(1, 2))
+    p.add_argument("--input-pipeline", choices=("baseline", "prefetch"))
+    p.add_argument("--workers", "--decode-workers", dest="decode_workers", type=int, default=6)
+    p.add_argument("--prefetch-groups", type=int, default=6)
     p.add_argument("--check-ddp", action="store_true")
     p.add_argument("--benchmark", action="store_true", help="Only write benchmark metrics and metadata")
     p.add_argument("--local-rank", "--local_rank", type=int)

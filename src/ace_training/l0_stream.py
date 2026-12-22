@@ -11,7 +11,7 @@ BASE = Path(os.environ.get("ACE_L0_ROOT", str(Path(__file__).resolve().parents[2
 CAMS = ("head", "left_wrist", "right_wrist")
 
 
-def _frames(remote, n, lo, hi):
+def _frames(remote, n, lo, hi, requested=None):
     # One camera at a time per worker. No local file and no bulk prefetch.
     import av
     from .preprocessing import letterbox_rgb
@@ -41,6 +41,7 @@ def _frames(remote, n, lo, hi):
                         "30s",
                     ],
                     timeout=100,
+                    env=dict(os.environ, GOMAXPROCS="2") if requested is not None else None,
                 )
             with av.open(io.BytesIO(buf)) as ctr:
                 del buf
@@ -51,7 +52,10 @@ def _frames(remote, n, lo, hi):
                 start = s.start_time or 0
                 if lo:
                     ctr.seek(start + int(lo / (30 * float(s.time_base))), stream=s)
-                out = np.empty((hi - lo, 240, 320, 3), np.uint8)
+                # PTS and corruption checks still cover every decoded frame.
+                # Transform only frames referenced by this episode's sampled windows.
+                out = {} if requested is not None else np.empty((hi - lo, 240, 320, 3), np.uint8)
+                reformatter = av.video.reformatter.VideoReformatter() if requested is not None else None
                 k = lo
                 for f in ctr.decode(video=0):
                     pos = (f.pts - start) * float(s.time_base) * 30
@@ -59,7 +63,8 @@ def _frames(remote, n, lo, hi):
                         continue
                     if f.is_corrupt or abs(pos - k) > 0.25:
                         raise ValueError((remote, "PTS", pos, k))
-                    out[k - lo] = letterbox_rgb(f, (240, 320))
+                    if requested is None or k in requested:
+                        out[k - lo] = letterbox_rgb(f, (240, 320), reformatter)
                     k += 1
                     if k == hi:
                         return out
@@ -113,6 +118,8 @@ class Stream:
         world=1,
         seed=42,
         prefetch_groups=1,
+        parallel_views=False,
+        decode_workers=6,
     ):
         self.task = task
         self.ratio = int(ratio)
@@ -140,7 +147,11 @@ class Stream:
             raise ValueError("Expected 150 distinct, source-ordered demonstrations")
         self.episode_counts = (nr, nh)
         self.digest = hashlib.sha256(raw).hexdigest()
+        if not 1 <= decode_workers <= 12:
+            raise ValueError("decode_workers must be 1..12 per process")
         self._io = ThreadPoolExecutor(max_workers=4)
+        # Keep camera jobs separate from coordinators waiting on their futures.
+        self._views = ThreadPoolExecutor(max_workers=decode_workers) if parallel_views else None
         self._windows = {}
         self._lengths = []
         self.videos = []
@@ -218,6 +229,11 @@ class Stream:
         for pool in self.pools:
             self._groups.extend(np.split(pool, np.flatnonzero(np.diff(pool[:, 0])) + 1))
 
+    def close(self):
+        self._io.shutdown(wait=True, cancel_futures=True)
+        if self._views is not None:
+            self._views.shutdown(wait=True, cancel_futures=True)
+
     def _read(self, group, col):
         # A slot owns 160 examples from one demonstration. No cross-record padding.
         episode = episode_at(group, col, self.ratio, self.seed)
@@ -229,7 +245,16 @@ class Stream:
         hi = int(np.minimum(choices[:, 1] + max(self.offsets) + 1, choices[:, 2]).max())
         lo = int(choices[0, 1])
         chosen = choices[rng.choice(len(choices), size=160, replace=len(choices) < 160)]
-        views = tuple(_frames(u, self._lengths[episode], lo, hi) for u in self.videos[episode])
+        if self._views is None:
+            views = tuple(_frames(u, self._lengths[episode], lo, hi) for u in self.videos[episode])
+        else:
+            # Same episode choice, RNG and padding as the serial implementation.
+            ids = np.minimum(chosen[:, 1, None] + self.offsets, chosen[:, 2, None] - 1)
+            needed = frozenset(ids.ravel().tolist())
+            futures = [self._views.submit(_frames, u, self._lengths[episode], min(needed),
+                                          max(needed) + 1, needed) for u in self.videos[episode]]
+            lo = min(needed)
+            views = tuple(f.result() for f in futures)
         return chosen, lo, views
 
     def plan(self, step):
@@ -266,14 +291,17 @@ class Stream:
         self._domain = (self._episodes >= counts(self.ratio)[0]).astype(np.int64)
         self._step = step
 
-    def batch(self, step, micro, size):
+    def batch(self, step, micro, size, *, image_out=None):
         if step != self._step:
             self.plan(step)
         sl = slice(micro * size, (micro + 1) * size)
         x = self._plan[sl]
         assert len(x) == size and 256 % (size * self.world) == 0
         epi, idx, stop, base = x.T
-        im = np.empty((size, len(self.offsets), len(self.cam), 240, 320, 3), np.uint8)
+        shape = (size, len(self.offsets), len(self.cam), 240, 320, 3)
+        im = np.empty(shape, np.uint8) if image_out is None else image_out
+        if im.shape != shape or im.dtype != np.uint8:
+            raise ValueError("Invalid image staging buffer")
         raw_frame = idx[:, None] + self.offsets
         frame = np.minimum(raw_frame, stop[:, None] - 1)
         target = idx[:, None] + np.arange(self.horizon)

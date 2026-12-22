@@ -38,7 +38,40 @@ def rgb(url, n, lo, hi):
     return np.broadcast_to(t[:, None, None, None], (len(t), 240, 320, 3))
 
 
+def check_benchmark_commands():
+    import contextlib
+    import io
+    import sys
+
+    for model in ("act", "dp", "dp_transformer", "pi05", "openwam_alpha"):
+        argv = ["plan.py", "--task", "toy", "--ratio", "1", "--model", model,
+                "--benchmark", "--output", "unused-output"]
+        with patch.object(sys, "argv", argv), patch.object(plan.subprocess, "run") as run, \
+                patch.object(plan, "report"), patch.object(Path, "mkdir"), \
+                patch.object(Path, "exists", return_value=False), patch.object(Path, "is_file", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            plan.main()
+            cmd = run.call_args.args[0]
+            assert cmd[cmd.index("--steps") + 1] == "30000" and "--benchmark-steps" in cmd
+            large = model in ("pi05", "openwam_alpha")
+            assert int(cmd[cmd.index("--micro-batch") + 1]) == (8 if large else 16)
+            assert int(cmd[cmd.index("--accumulate") + 1]) == (4 if large else 2)
+            if not large:
+                assert cmd[cmd.index("--workers") + 1] == "6"
+                assert cmd[cmd.index("--input-pipeline") + 1] == "prefetch"
+            with contextlib.redirect_stderr(io.StringIO()):
+                argv.extend(["--accumulate", "1"])
+                try:
+                    plan.main()
+                except SystemExit as error:
+                    assert error.code == 2
+                else:
+                    raise AssertionError("Expected rejection of invalid global batch")
+            run.assert_called_once()
+
+
 def check():
+    check_benchmark_commands()
     runs = list(plan.matrix())
     assert len(runs) == len({r["run"] for r in runs}) == 64
     for r in runs:
@@ -65,6 +98,16 @@ def check():
                     assert np.isfinite(batch["action"]).all() and not batch["pad"].any()
                     t = batch["image"][:, 0, 0, 0, 0, 0]
                     assert np.array_equal(batch["image"][:, :, 0, 0, 0, 0], t[:, None] + np.array(offsets))
+                    # Repartition one full logical update. Check all fields, including
+                    # sample order, views, action targets, domains and padding masks.
+                    small = (4 if name in ("pi05", "openwam_alpha") else 16) * (8 // world)
+                    for part in range(256 // (world * small * 2)):
+                        double = data.batch(0, part, 2 * small)
+                        for half in (0, 1):
+                            single = data.batch(0, 2 * part + half, small)
+                            sl = slice(half * small, (half + 1) * small)
+                            for field in single:
+                                assert np.array_equal(single[field], double[field][sl]), field
                     print("PASS", name, batch["image"].shape, batch["action"].shape)
                 finally:
                     data._io.shutdown()

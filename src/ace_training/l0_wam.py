@@ -90,8 +90,18 @@ def convert(b, stats, prompt, size):
 
 
 def run(a):
+    from .l0_settings import runtime_settings
+    h = runtime_settings("openwam_alpha", a.micro_batch, a.accumulate)
     out = a.output.resolve()
-    h = settings()["models"]["openwam_alpha"]
+    stop = a.steps if a.benchmark_steps is None else a.benchmark_steps
+    if not 1 <= stop <= a.steps <= 30000:
+        raise ValueError("Invalid training or benchmark duration")
+    if a.benchmark_steps and (out / "metrics.jsonl").exists():
+        raise ValueError("Use a fresh benchmark directory")
+    if a.gradient_checkpointing == "off":
+        h["use_gradient_checkpointing"] = False
+    elif a.gradient_checkpointing == "on":
+        h.pop("use_gradient_checkpointing", None)
     rank = 0 if a.check else int(os.environ["RANK"])
     world = h["gpus"] if a.check else int(os.environ["WORLD_SIZE"])
     size = h["micro_per_gpu"]
@@ -101,7 +111,7 @@ def run(a):
         torch.cuda.device_count() != 8 or int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != 8
     ):
         raise RuntimeError("OpenWAM-alpha requires eight local GPUs")
-    resume = None if a.check else ckpt.find_latest_accel_state(str(out))
+    resume = None if a.check or a.benchmark_steps else ckpt.find_latest_accel_state(str(out))
     cfg = OmegaConf.load(ROOT / "configs/train.yaml")
     del cfg.defaults
     cfg.model = OmegaConf.load(BASE / "config.yaml").model
@@ -144,7 +154,7 @@ def run(a):
             save_steps=h["save_every"] * accum,
             zero_stage=2,
             mixed_precision="bf16",
-            use_gradient_checkpointing=True,
+            use_gradient_checkpointing=h.get("use_gradient_checkpointing", True),
             save_full_states_for_resume=True,
             keep_last_k_ckpts=1,
             output_path=str(out),
@@ -209,6 +219,7 @@ def run(a):
     trainer = OpenWAMTrainer(cfg, accelerator=acc)
     if rank == 0 and not resume:
         atomic(out / "run.json", spec)
+    if rank == 0 and not resume and not a.benchmark_steps:
         trainer.architecture.save_assets_for_deployment(str(out), cfg)
         copy_ckpt_artifacts(str(BASE), str(out))
         ckpt.save_config(str(out), cfg)
@@ -218,6 +229,8 @@ def run(a):
     sched = trainer.build_lr_scheduler(opt, a.steps)
     opt, _, sched = trainer.prepare_accelerate(opt, None, sched)
     engine = trainer.architecture
+    if acc.unwrap_model(engine)._use_gradient_checkpointing != cfg.training.use_gradient_checkpointing:
+        raise RuntimeError("OpenWAM recomputation setting mismatch")
     if (
         engine.train_batch_size() != 256
         or engine.train_micro_batch_size_per_gpu() != size
@@ -233,13 +246,13 @@ def run(a):
     history = out / "metrics.jsonl"
     with ThreadPoolExecutor(1) as pool:
         pending = pool.submit(get, start * accum) if start < a.steps else None
-        for step in range(start, a.steps):
+        for step in range(start, stop):
             t0 = time.monotonic()
             sums = torch.zeros(3, device=acc.device)
             for micro in range(accum):
                 i = step * accum + micro
                 batch = pending.result()
-                if i + 1 < a.steps * accum:
+                if i + 1 < stop * accum:
                     pending = pool.submit(get, i + 1)
                 torch.manual_seed(per_step_seed(42, rank=rank, step=i))
                 with acc.accumulate(engine):
@@ -258,8 +271,14 @@ def run(a):
                             sched.step()
                         opt.zero_grad()
             total, video, action = acc.reduce(sums / accum, reduction="mean").tolist()
+            if a.benchmark_steps:
+                torch.cuda.synchronize()
             if rank == 0:
                 record = dict(
+                    wall_time=time.time(), global_batch=engine.train_batch_size(),
+                    optimizer_steps=engine.global_steps, peak_gib=torch.cuda.max_memory_allocated()/2**30,
+                    micro_per_gpu=size, accumulate=accum,
+                    gradient_checkpointing=cfg.training.use_gradient_checkpointing,
                     step=step + 1,
                     loss=total,
                     video=video,
@@ -269,8 +288,10 @@ def run(a):
                 )
                 with history.open("a") as log:
                     print(json.dumps(record), file=log)
-                if step == start or (step + 1) % 10 == 0:
+                if a.benchmark_steps or step == start or (step + 1) % 10 == 0:
                     print(json.dumps(record), flush=True)
+            if a.benchmark_steps:
+                continue
             if (step + 1) % h["save_every"] == 0 or step + 1 == a.steps:
                 staging = out.parent / ("." + out.name + ".wam-staging")
                 name = f"accel_state_step_{(step + 1) * accum}"
@@ -280,6 +301,10 @@ def run(a):
                     atomic(out / "READY", name + "\n")
                     ckpt.manage_checkpoints(str(out), keep_last_k=1)
                 acc.wait_for_everyone()
+    stream.close()
+    if a.benchmark_steps:
+        acc.wait_for_everyone()
+        return
     ckpt.save_weights(acc, engine, str(out), a.steps, final=True)
     acc.wait_for_everyone()
     if rank == 0:
@@ -292,6 +317,10 @@ if __name__ == "__main__":
     p.add_argument("--ratio", type=int, choices=range(4), required=True)
     p.add_argument("--steps", type=int, default=30000)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--benchmark-steps", type=int, help="No checkpoints, count optimizer updates")
+    p.add_argument("--micro-batch", type=int, choices=(4, 8))
+    p.add_argument("--accumulate", type=int, choices=(4, 8))
+    p.add_argument("--gradient-checkpointing", choices=("on", "off"))
     p.add_argument("--check", action="store_true")
     try:
         run(p.parse_args())

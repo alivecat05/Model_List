@@ -10,6 +10,7 @@ import optax
 import pytest
 
 from openpi.models import model as _model
+from openpi.models import pi0_config
 from openpi.shared import array_typing as at
 from openpi.shared import nnx_utils
 from openpi.training import checkpoints
@@ -70,12 +71,14 @@ def _assert_trees_close(actual, expected):
 
 
 @pytest.mark.parametrize("freeze_param", [None, "bias", "kernel"])
-def test_eight_microbatches_match_large_batch(freeze_param):
+@pytest.mark.parametrize("accum", [4, 8])
+def test_microbatches_match_large_batch(freeze_param, accum):
+    micro_size = 16 // accum
     config = _config.TrainConfig(
         name="accum_test",
         model=_RegressorConfig(),
-        batch_size=2,
-        gradient_accumulation_steps=8,
+        batch_size=micro_size,
+        gradient_accumulation_steps=accum,
         ema_decay=0.9,
         freeze_filter=nnx_utils.PathRegex(freeze_param) if freeze_param else nnx.Nothing,
     )
@@ -94,11 +97,11 @@ def test_eight_microbatches_match_large_batch(freeze_param):
         full_state, full_info = full_step(rng, full_state, (observation, actions))
         previous = state
         losses = []
-        for micro in range(8):
-            batch = jax.tree.map(lambda a, i=micro: a[i * 2 : (i + 1) * 2], (observation, actions))
+        for micro in range(accum):
+            batch = jax.tree.map(lambda a, i=micro: a[i * micro_size : (i + 1) * micro_size], (observation, actions))
             state, info = step(rng, state, batch)
             losses.append(info["loss"])
-            if micro < 7:
+            if micro + 1 < accum:
                 assert int(state.step) == update
                 _assert_trees_close(state.params, previous.params)
                 _assert_trees_close(state.ema_params, previous.ema_params)
@@ -217,18 +220,22 @@ def test_restore_legacy_checkpoint_mid_accumulation(tmp_path, ema_decay):
     manager.close()
 
 
-def test_pi05_accumulation_traces():
+@pytest.mark.parametrize("accum", [4, 8])
+def test_pi05_accumulation_traces(accum):
     # Trace the real model and its NNX/Linen state without allocating model weights
     # or occupying GPUs used by an ongoing training job.
-    config = dataclasses.replace(
-        _config.get_config("pi05_franka_mobile_full"), batch_size=2, gradient_accumulation_steps=8
+    config = _config.TrainConfig(
+        name="pi05_l0_trace",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=50),
+        batch_size=256 // accum,
+        gradient_accumulation_steps=accum,
     )
     rng = jax.random.key(0)
     mesh = sharding.make_mesh(1)
     state, _ = train.init_train_state(config, rng, mesh, resume=True)
     with sharding.set_mesh(mesh):
         result, info = jax.eval_shape(
-            functools.partial(train.train_step, config), rng, state, config.model.inputs_spec(batch_size=2)
+            functools.partial(train.train_step, config), rng, state, config.model.inputs_spec(batch_size=config.batch_size)
         )
     assert jax.tree.structure(result) == jax.tree.structure(state)
     assert info["grad_norm"].shape == ()
